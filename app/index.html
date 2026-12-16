@@ -197,7 +197,7 @@
           <button id="ruleAdd" style="background:var(--accent);color:#fff;border:0;border-radius:9px;padding:0 20px;font-weight:700;cursor:pointer">Remember</button>
         </div>
         <h3 style="margin:22px 0 4px">Fixed policy</h3>
-        <p style="color:var(--muted);font-size:13px;line-height:1.7">Daily cap $100 · Per-transaction cap $100 · Confirm above $50 · Allowlist enforced (new addresses need approval first).</p>
+        <p style="color:var(--muted);font-size:13px;line-height:1.7">Per-transaction cap $100 · Confirm above $50. The daily cap, new address approval and weekend rule come from the remembered rules above, so deleting one stops that check. Recall enforces the rule shapes it recognises: a daily spending cap, never pay a brand-new address without asking first, and never pay on weekends. Any other rule is stored as a note and does not change a payment check, and Recall says so when you add it.</p>
       </div>
     </section>
 
@@ -293,6 +293,42 @@ let activity = JSON.parse(localStorage.getItem('recall-activity') || '[]');
 if (!activity.length) activity = [{ t: '2026-11-02', v: 'PROOF', x: '0.01 testnet NEAR sent recallwallet.testnet → recallwallet-freelancer.testnet (explorer: LjE4Sn8ZTKkYnbQqwurHmvuBnAEK2uizCjhpuDPzuAs)' }];
 const allowlist = ['freelancer', '0xe36e0ec8adb83fabd273d23f4ed26bd7ee197354'];
 function saveRules(){ localStorage.setItem('recall-rules', JSON.stringify(rules)); }
+// Remembered rules are only claimed as applied when the check below actually
+// consults them. Three shapes are recognised and enforced: a daily cap,
+// new address approval, and no weekend payments. Anything else is a note.
+const DAILY_CAP_RULE = /never spend more than \$?(\d+(?:\.\d+)?)\s*(?:a day|per day|daily)\b/i;
+const NEW_ADDRESS_RULE = /never pay a brand[ -]new address without asking/i;
+const WEEKEND_RULE = /never pay on weekends/i;
+function recognisedRule(r){ return DAILY_CAP_RULE.test(r) || NEW_ADDRESS_RULE.test(r) || WEEKEND_RULE.test(r); }
+function hasRule(pattern){ return rules.some(function(r){ return pattern.test(r); }); }
+function dailyCapCents(){
+  let cap = null;
+  rules.forEach(function(r){
+    const m = String(r).match(DAILY_CAP_RULE);
+    if (m){ const cents = Math.round(parseFloat(m[1]) * 100); if (cap === null || cents < cap) cap = cents; }
+  });
+  return cap;
+}
+function money(cents){ return '$' + (cents / 100).toFixed(2).replace(/\.00$/, ''); }
+// Spend is tracked per UTC day, matching the vault panel, and only payments
+// that were allowed or confirmed count. Blocked payments never add to it,
+// and deleting a cap rule does not erase what was already spent today.
+function todayKey(){ return new Date().toISOString().slice(0, 10); }
+let spent = JSON.parse(localStorage.getItem('recall-spent') || 'null');
+if (!spent || typeof spent.cents !== 'number') spent = { day: todayKey(), cents: 0 };
+function saveSpent(){ localStorage.setItem('recall-spent', JSON.stringify(spent)); }
+function spentTodayCents(){
+  if (spent.day !== todayKey()){ spent = { day: todayKey(), cents: 0 }; saveSpent(); }
+  return spent.cents;
+}
+function recordSpend(amount){
+  spent = { day: todayKey(), cents: spentTodayCents() + Math.round(amount * 100) };
+  saveSpent();
+  return spent.cents;
+}
+function normaliseRecipient(to){
+  return String(to).trim().toLowerCase().replace(/[.\s]+$/, '').replace(/^(my|the)\s+/, '');
+}
 function saveActivity(){ localStorage.setItem('recall-activity', JSON.stringify(activity.slice(0, 30))); }
 function renderRules(){
   rulesEl.textContent = '';
@@ -321,10 +357,15 @@ function bubble(cls, verdict, verdictCls, text){
   d.appendChild(document.createTextNode(text)); chat.appendChild(d); chat.scrollTop = chat.scrollHeight; return d;
 }
 function sayUser(text){ bubble('user', null, '', text); }
-function check(amount, to){
+function check(amount, to, confirmed){
+  const cents = Math.round(amount * 100);
+  if (!(cents > 0)) return ['BLOCKED', 'no', 'Amount $' + amount + ' is not a payment I can make.'];
   if (amount > 100) return ['BLOCKED', 'no', 'Amount $' + amount + ' exceeds the per-transaction cap of $100. I remember your rules, so I stopped this one and I can tell you exactly why.'];
-  if (!allowlist.some(function(a){ return to.toLowerCase().includes(a); })) return ['BLOCKED', 'no', 'Address ' + to + ' is not on your allowlist, and new addresses need your approval first. I remember your rules, so I stopped this one and I can tell you exactly why.'];
-  if (amount > 50) return ['NEEDS_CONFIRMATION', 'warn', 'Amount $' + amount + ' is above your $50 confirmation threshold. Confirm to proceed.'];
+  if (hasRule(WEEKEND_RULE) && [0, 6].indexOf(new Date().getDay()) !== -1) return ['BLOCKED', 'no', 'You told me to never pay on weekends, and today is a weekend day. I stopped this one and I can tell you exactly why.'];
+  if (hasRule(NEW_ADDRESS_RULE) && allowlist.indexOf(normaliseRecipient(to)) === -1) return ['BLOCKED', 'no', 'Address ' + to + ' is not on your allowlist, and new addresses need your approval first. I remember your rules, so I stopped this one and I can tell you exactly why.'];
+  const cap = dailyCapCents();
+  if (cap !== null && spentTodayCents() + cents > cap) return ['BLOCKED', 'no', 'This would take today to ' + money(spentTodayCents() + cents) + ', past your remembered daily cap of ' + money(cap) + '. You have already spent ' + money(spentTodayCents()) + ' today, so ' + money(cap - spentTodayCents()) + ' is left. I stopped this one and I can tell you exactly why.'];
+  if (amount > 50 && !confirmed) return ['NEEDS_CONFIRMATION', 'warn', 'Amount $' + amount + ' is above your $50 confirmation threshold. Confirm to proceed.'];
   return ['ALLOWED', 'ok', 'Passes all spending rules.'];
 }
 function respond(text){
@@ -332,18 +373,28 @@ function respond(text){
   setTimeout(function(){
     typing.remove();
     const remember = text.match(/^remember:\s*(.+)$/i);
-    if (remember){ const newRule = remember[1].trim(); if (rules.some(function(r){ return String(r).trim().toLowerCase() === newRule.toLowerCase(); })){ bubble('agent', 'REMEMBERED', 'ok', 'Already remembered: ' + newRule + '. I have not added a second copy.'); return; } rules.push(newRule); saveRules(); renderRules(); bubble('agent', 'REMEMBERED', 'ok', 'Remembered: ' + newRule + '. I will apply it from now on, even after you reload.'); logActivity('RULE', 'Remembered: ' + newRule); return; }
+    if (remember){ const newRule = remember[1].trim(); if (rules.some(function(r){ return String(r).trim().toLowerCase() === newRule.toLowerCase(); })){ bubble('agent', 'REMEMBERED', 'ok', 'Already remembered: ' + newRule + '. I have not added a second copy.'); return; } rules.push(newRule); saveRules(); renderRules(); bubble('agent', 'REMEMBERED', 'ok', recognisedRule(newRule) ? 'Remembered: ' + newRule + '. I will apply it from now on, even after you reload.' : 'Remembered as a note: ' + newRule + '. I can only enforce a daily spending cap, new address approval, and never pay on weekends, so this one will not change a payment check.'); logActivity('RULE', 'Remembered: ' + newRule); return; }
     const m = text.match(/send \$?(\d+(?:\.\d+)?) to (.+?)(?: on (\w+))?$/i);
     if (!m){ bubble('agent', null, '', 'Try: "send $20 to my freelancer on Base", or "remember: …"'); return; }
     const amount = parseFloat(m[1]), to = m[2], chain = m[3] || 'Base';
     const res = check(amount, to);
     if (res[0] === 'ALLOWED'){
-      bubble('agent', 'ALLOWED', 'ok', 'Passes all spending rules. I would pay $' + amount + ' to ' + to + ' on ' + chain + ' from the derived ' + chain + ' address, via NEAR Intents (mainnet settlement; dry quote only in this testnet demo).');
+      const total = recordSpend(amount);
+      bubble('agent', 'ALLOWED', 'ok', 'Passes all spending rules. I would pay $' + amount + ' to ' + to + ' on ' + chain + ' from the derived ' + chain + ' address, via NEAR Intents (mainnet settlement; dry quote only in this testnet demo). Spent today: ' + money(total) + (dailyCapCents() !== null ? ' of your ' + money(dailyCapCents()) + ' daily cap.' : '.'));
       logActivity('ALLOWED', '$' + amount + ' to ' + to + ' on ' + chain);
     } else if (res[0] === 'NEEDS_CONFIRMATION'){
       const d = bubble('agent', 'NEEDS CONFIRMATION', 'warn', res[2]);
       const btn = document.createElement('button'); btn.className = 'confirmbtn'; btn.textContent = 'Confirm payment';
-      btn.onclick = function(){ btn.remove(); bubble('agent', 'ALLOWED', 'ok', 'Confirmed by you. I would pay $' + amount + ' to ' + to + ' on ' + chain + ' from the derived ' + chain + ' address, via NEAR Intents.'); logActivity('ALLOWED (confirmed)', '$' + amount + ' to ' + to + ' on ' + chain); };
+      btn.onclick = function(){
+        btn.remove();
+        // Recheck at confirm time, so two pending confirmations cannot each
+        // pass against the same remaining daily cap.
+        const again = check(amount, to, true);
+        if (again[0] !== 'ALLOWED'){ bubble('agent', 'BLOCKED', 'no', again[2]); logActivity('BLOCKED', '$' + amount + ' to ' + to + ' on ' + chain + ' at confirmation. ' + again[2]); return; }
+        const total = recordSpend(amount);
+        bubble('agent', 'ALLOWED', 'ok', 'Confirmed by you. I would pay $' + amount + ' to ' + to + ' on ' + chain + ' from the derived ' + chain + ' address, via NEAR Intents. Spent today: ' + money(total) + (dailyCapCents() !== null ? ' of your ' + money(dailyCapCents()) + ' daily cap.' : '.'));
+        logActivity('ALLOWED (confirmed)', '$' + amount + ' to ' + to + ' on ' + chain);
+      };
       d.appendChild(document.createElement('br')); d.appendChild(btn);
       logActivity('NEEDS CONFIRMATION', '$' + amount + ' to ' + to + ' on ' + chain);
     } else {
@@ -395,7 +446,7 @@ document.getElementById('ruleAdd').onclick = function(){
   const v = document.getElementById('ruleInput').value.trim(); if (!v) return;
   if (rules.some(function(r){ return String(r).trim().toLowerCase() === v.toLowerCase(); })){ document.getElementById('ruleInput').value = ''; bubble('agent', 'REMEMBERED', 'ok', 'Already remembered: ' + v + ' — no second copy added.'); showView('chat'); return; }
   rules.push(v); saveRules(); renderRules(); document.getElementById('ruleInput').value = '';
-  bubble('agent', 'REMEMBERED', 'ok', 'Remembered: ' + v); showView('chat');
+  bubble('agent', 'REMEMBERED', 'ok', recognisedRule(v) ? 'Remembered: ' + v + '. I will apply it from now on.' : 'Remembered as a note: ' + v + '. I can only enforce a daily spending cap, new address approval, and never pay on weekends, so this one will not change a payment check.'); showView('chat');
 };
 // ---- window chrome: drag, minimize, maximize, close ----
 const win = document.getElementById('window');
